@@ -8052,6 +8052,7 @@ function netErr(e) {
     : new Error('Không kết nối được máy chủ.');
 }
 
+
 async function remoteAuth(path, body) {
   var client = window.supabase.createClient(
     window.PZ_AUTH_CONFIG.supabaseUrl,
@@ -8064,14 +8065,14 @@ async function remoteAuth(path, body) {
     result = await client.auth.signUp({
       email: body.email,
       password: body.password,
-     
-options: {
-  data: {
-    name: body.name || body.fullName || '',
-    venue: body.venue || '',
-    plan: 'trial'
-  }
-}
+      options: {
+        emailRedirectTo: 'https://peakzone-43mx.netlify.app/',
+        data: {
+          name: body.name || body.fullName || '',
+          venue: body.venue || '',
+          plan: 'trial'
+        }
+      }
     });
   } else if (path === '/auth/login') {
     result = await client.auth.signInWithPassword({
@@ -8107,6 +8108,30 @@ options: {
 
   return pzUser;
 }
+
+  // Người dùng quay lại từ liên kết xác minh email (Supabase gắn ?code=... hoặc #access_token=... / #error=... vào URL)
+  async function handleEmailReturn() {
+    var q = new URLSearchParams(location.search), h = new URLSearchParams(location.hash.replace(/^#/, ''));
+    var code = q.get('code'), errDesc = q.get('error_description') || h.get('error_description');
+    if (!code && !h.get('access_token') && !errDesc) return null;
+    var res;
+    if (errDesc) {
+      res = { msg: 'Xác minh email thất bại: ' + errDesc + '. Hãy đăng ký lại hoặc thử đăng nhập.' };
+    } else {
+      try {
+        var client = window.supabase.createClient(window.PZ_AUTH_CONFIG.supabaseUrl, window.PZ_AUTH_CONFIG.supabaseKey);
+        var r = await client.auth.getSession(); // client tự đọc token trên URL khi khởi tạo
+        if (!(r.data && r.data.session) && code) r = await client.auth.exchangeCodeForSession(code);
+        res = (r.data && r.data.session) || !r.error
+          ? { ok: true, msg: 'Xác minh email thành công! Bây giờ bạn hãy đăng nhập.' }
+          : { msg: 'Xác minh email thất bại: ' + r.error.message };
+      } catch (e) {
+        res = { msg: 'Xác minh email thất bại: ' + (e && e.message || e) };
+      }
+    }
+    try { history.replaceState({}, document.title, location.pathname); } catch (e) {}
+    return res;
+  }
 
   // Kiểm tra phiên đã lưu. Trả về {user, offline} hoặc null nếu phải đăng nhập lại.
   
@@ -8165,6 +8190,7 @@ async function validate(ses) {
     '#pz-auth .go{width:100%;margin-top:18px;padding:11px;border:0;border-radius:11px;background:#a3e635;color:#0b1220;font-weight:900;font-size:13px;cursor:pointer}#pz-auth .go[disabled]{opacity:.55;cursor:wait}' +
     '#pz-auth .ghost{width:100%;margin-top:10px;padding:10px;border-radius:11px;border:1px solid #334155;background:transparent;color:#e2e8f0;font-weight:700;font-size:12px;cursor:pointer}' +
     '#pz-auth .e{min-height:18px;margin-top:12px;color:#fda4af;font-size:12px}#pz-auth .n{margin-top:14px;padding:9px 11px;border-radius:10px;background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.3);color:#fcd34d;font-size:11px;line-height:1.5}' +
+    '#pz-auth .e.ok{color:#a3e635}' +
     '#pz-auth p{color:#cbd5e1;font-size:13px;line-height:1.55;margin:8px 0}';
 
   function root() {
@@ -8178,7 +8204,7 @@ async function validate(ses) {
   function brand() { return '<div class="b"><div class="lg">PZ</div><div><b>PeakZone</b><small>Tournament Engine · Quản lý giải Pickleball</small></div></div>'; }
   function unlock() { document.documentElement.classList.remove('pz-locked'); var el = document.getElementById('pz-auth'); if (el) el.remove(); }
 
-  function renderForm(msg) {
+  function renderForm(msg, ok) {
     var el = root(), reg = tab === 'register';
     var fields = (reg ? '<label>Họ tên</label><input name="name" autocomplete="name" maxlength="80" required />' +
       '<label>Tên sân / đơn vị tổ chức</label><input name="venue" maxlength="80" required />' : '') +
@@ -8187,7 +8213,7 @@ async function validate(ses) {
       (reg ? '<label>Nhập lại mật khẩu</label><input name="password2" type="password" autocomplete="new-password" maxlength="128" required />' : '');
     el.innerHTML = '<div class="c">' + brand() +
       (regOpen ? '<div class="t"><button type="button" data-tab="login" class="' + (!reg ? 'on' : '') + '">Đăng nhập</button><button type="button" data-tab="register" class="' + (reg ? 'on' : '') + '">Đăng ký</button></div>' : '') +
-      '<form id="pz-auth-form" novalidate>' + fields + '<div class="e" role="alert" aria-live="polite">' + esc(msg || '') + '</div>' +
+      '<form id="pz-auth-form" novalidate>' + fields + '<div class="e' + (ok ? ' ok' : '') + '" role="alert" aria-live="polite">' + esc(msg || '') + '</div>' +
       '<button class="go" type="submit">' + (reg ? 'Tạo tài khoản' + (CFG.trialDays ? ' · dùng thử ' + CFG.trialDays + ' ngày' : '') : 'Đăng nhập') + '</button></form>' +
       (mode === 'local' ? '<div class="n">Chế độ demo cục bộ: tài khoản chỉ lưu trên trình duyệt này và không có tính bảo mật. Bản bán cần chạy cùng máy chủ xác thực.</div>' : '') + '</div>';
     Array.prototype.forEach.call(el.querySelectorAll('[data-tab]'), function (b) { b.onclick = function () { tab = b.getAttribute('data-tab'); renderForm(); }; });
@@ -8213,7 +8239,7 @@ async function validate(ses) {
       accept(user).then(done);
     } catch (e) { err.textContent = e.message || 'Có lỗi xảy ra.'; btn.disabled = false; }
   }
-  function showForm() { return new Promise(function (res) { pendingResolve = res; renderForm(); }); }
+  function showForm(note) { return new Promise(function (res) { pendingResolve = res; renderForm(note && note.msg, note && note.ok); }); }
 
   function showExpired(user) {
     return new Promise(function (res) {
@@ -8247,13 +8273,14 @@ async function validate(ses) {
   async function boot() {
     if (CFG.publicBypass && isPublic()) { if (typeof Storage !== 'undefined' && Storage.NS === undefined) Storage.NS = ''; unlock(); return null; }
     mode = await detectMode(); PZAuth.mode = mode;
+    var note = mode === 'remote' ? await handleEmailReturn() : null;
     var ses = loadSes();
     if (ses && ses.mode === mode && ses.user) {
       var v = await validate(ses);
       if (v) return accept(v.user, v.offline);
       saveSes(null);
     }
-    return showForm();
+    return showForm(note);
   }
   var timer = null;
   function startRecheck() {
