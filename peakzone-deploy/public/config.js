@@ -1,8 +1,14 @@
-// Cấu hình đăng nhập cho PeakZone. mode:'remote' = bắt buộc xác thực qua máy chủ (Netlify + Supabase).
+
+// Cấu hình xác thực PeakZone
 window.PZ_AUTH_CONFIG = {
-  mode: 'remote',
-  apiBase: '/api',
+  mode: 'supabase',
+  supabaseUrl: 'https://lktlslmmfjrolcwfsxhy.supabase.co',
+  supabaseKey: 'sb_publishable_yNLtXLhGQpRFTKcuwodeNg_amf84LjW',
   trialDays: 14,
-  publicBypass: true,
-  contact: { text: 'Liên hệ để gia hạn tài khoản.', phone: '', url: '' }
+  publicBypass: false,
+  contact: {
+    text: 'Liên hệ để gia hạn tài khoản.',
+    phone: '',
+    url: ''
+  }
 };
