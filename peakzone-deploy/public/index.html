@@ -10,6 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icons/icon-192.svg" type="image/svg+xml" />
   <script src="/config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- FontAwesome Icons CDN -->
@@ -8038,34 +8039,117 @@
       return { ok: r.ok, status: r.status, data: j || {} };
     } finally { clearTimeout(to); }
   }
-  async function detectMode() {
-    if (CFG.mode === 'remote') return 'remote';
-    if (CFG.mode === 'local') return 'local';
-    try { var r = await api('/health', { timeout: 2500 }); if (r.ok && r.data && r.data.ok) { regOpen = r.data.register !== false; return 'remote'; } } catch (e) {}
-    return 'local';
+  
+async function detectMode() {
+  if (CFG.mode === 'local') return 'local';
+  return 'remote';
+}
+
+  
+function netErr(e) {
+  return e && e.message
+    ? e
+    : new Error('Không kết nối được máy chủ.');
+}
+
+async function remoteAuth(path, body) {
+  var client = window.supabase.createClient(
+    window.PZ_AUTH_CONFIG.supabaseUrl,
+    window.PZ_AUTH_CONFIG.supabaseKey
+  );
+
+  var result;
+
+  if (path === '/auth/register') {
+    result = await client.auth.signUp({
+      email: body.email,
+      password: body.password,
+     
+options: {
+  data: {
+    name: body.name || body.fullName || '',
+    venue: body.venue || '',
+    plan: 'trial'
   }
-  function netErr(e) { return e && e.message && !/Failed to fetch|abort|network/i.test(e.message) ? e : new Error('Không kết nối được máy chủ. Kiểm tra mạng rồi thử lại.'); }
-  async function remoteAuth(path, body) {
-    var r;
-    try { r = await api(path, { method: 'POST', body: body }); } catch (e) { throw netErr(e); }
-    if (!r.ok) throw new Error(r.data.error || 'Yêu cầu thất bại (' + r.status + ').');
-    saveSes({ mode: 'remote', token: r.data.token, user: r.data.user, cachedAt: Date.now() });
-    return r.data.user;
+}
+    });
+  } else if (path === '/auth/login') {
+    result = await client.auth.signInWithPassword({
+      email: body.email,
+      password: body.password
+    });
+  } else {
+    throw new Error('Phương thức xác thực không hợp lệ.');
   }
+
+  if (result.error) throw result.error;
+
+  var session = result.data.session;
+  var user = result.data.user;
+
+  if (!session) {
+    throw new Error('Vui lòng kiểm tra email để xác nhận tài khoản.');
+  }
+
+  var pzUser = {
+    id: user.id,
+    email: user.email,
+    name: user.user_metadata?.name || user.email,
+    role: 'user'
+  };
+
+  saveSes({
+    mode: 'remote',
+    token: session.access_token,
+    user: pzUser,
+    cachedAt: Date.now()
+  });
+
+  return pzUser;
+}
+
   // Kiểm tra phiên đã lưu. Trả về {user, offline} hoặc null nếu phải đăng nhập lại.
-  async function validate(ses) {
-    if (mode === 'local') {
-      var acc = jget(ACC_KEY, []).filter(function (a) { return a.id === ses.user.id; })[0];
-      return acc ? { user: pubUser(acc) } : null;
-    }
-    try {
-      var r = await api('/auth/me', { token: ses.token });
-      if (r.ok) { saveSes({ mode: 'remote', token: ses.token, user: r.data.user, cachedAt: Date.now() }); return { user: r.data.user }; }
-      if (r.status === 401 || r.status === 403) return null;
-    } catch (e) { /* mất mạng: dùng chế độ ngoại tuyến có hạn */ }
-    var fresh = ses.cachedAt && Date.now() - ses.cachedAt < CFG.graceHours * 3600000;
-    return fresh && !isExpired(ses.user) ? { user: ses.user, offline: true } : null;
+  
+async function validate(ses) {
+  if (mode === 'local') {
+    var acc = jget(ACC_KEY, []).filter(function (a) {
+      return a.id === ses.user.id;
+    })[0];
+    return acc ? { user: pubUser(acc) } : null;
   }
+
+  try {
+    var client = window.supabase.createClient(
+      window.PZ_AUTH_CONFIG.supabaseUrl,
+      window.PZ_AUTH_CONFIG.supabaseKey
+    );
+
+    var result = await client.auth.getUser();
+
+    if (result.error || !result.data.user) return null;
+
+    var user = result.data.user;
+
+    var pzUser = {
+      id: user.id,
+      email: user.email,
+      name: user.user_metadata?.name || user.email,
+      role: 'user'
+    };
+
+    saveSes({
+      mode: 'remote',
+      token: (await client.auth.getSession()).data.session?.access_token,
+      user: pzUser,
+      cachedAt: Date.now()
+    });
+
+    return { user: pzUser };
+  } catch (e) {
+    return null;
+  }
+}
+
 
   /* ---------- giao diện ---------- */
   var STYLE = '#pz-auth{position:fixed;inset:0;z-index:2000;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto;' +
@@ -8184,12 +8268,28 @@
     }, Math.max(1, CFG.recheckMinutes) * 60000);
   }
 
-  PZAuth.logout = function () {
-    var ses = loadSes(); saveSes(null);
-    if (ses && ses.mode === 'remote') { try { api('/auth/logout', { method: 'POST', token: ses.token, timeout: 1500 }).catch(function () {}); } catch (e) {} }
-    try { sessionStorage.removeItem(PUB_KEY); } catch (e) {}
-    location.href = location.pathname;
-  };
+  
+PZAuth.logout = async function () {
+  try {
+    var client = window.supabase.createClient(
+      window.PZ_AUTH_CONFIG.supabaseUrl,
+      window.PZ_AUTH_CONFIG.supabaseKey
+    );
+
+    await client.auth.signOut();
+  } catch (e) {
+    console.error('Lỗi đăng xuất:', e);
+  }
+
+  saveSes(null);
+
+  try {
+    sessionStorage.removeItem(PUB_KEY);
+  } catch (e) {}
+
+  location.href = location.pathname;
+};
+
   PZAuth.chipText = function () {
     var u = this.user; if (!u) return '';
     var d = daysLeft(u), warn = d != null && d <= 3;
