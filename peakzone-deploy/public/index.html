@@ -8052,11 +8052,83 @@ function netErr(e) {
     : new Error('Không kết nối được máy chủ.');
 }
 
+
 async function remoteAuth(path, body) {
   var client = window.supabase.createClient(
     window.PZ_AUTH_CONFIG.supabaseUrl,
     window.PZ_AUTH_CONFIG.supabaseKey
   );
+
+  // Xử lý mã xác minh email khi quay lại website
+  var url = new URL(window.location.href);
+  var code = url.searchParams.get('code');
+
+  if (code) {
+    var verify = await client.auth.exchangeCodeForSession(code);
+
+    if (verify.error) {
+      throw new Error('Xác minh email thất bại: ' + verify.error.message);
+    }
+
+    window.history.replaceState(
+      {},
+      document.title,
+      window.location.pathname
+    );
+
+    throw new Error('Xác minh email thành công! Bây giờ bạn hãy đăng nhập.');
+  }
+
+  var result;
+
+  if (path === '/auth/register') {
+    result = await client.auth.signUp({
+      email: body.email,
+      password: body.password,
+      options: {
+        emailRedirectTo: 'https://peakzone-43mx.netlify.app/',
+        data: {
+          name: body.name || body.fullName || '',
+          venue: body.venue || '',
+          plan: 'trial'
+        }
+      }
+    });
+  } else if (path === '/auth/login') {
+    result = await client.auth.signInWithPassword({
+      email: body.email,
+      password: body.password
+    });
+  } else {
+    throw new Error('Phương thức xác thực không hợp lệ.');
+  }
+
+  if (result.error) throw result.error;
+
+  var session = result.data.session;
+  var user = result.data.user;
+
+  if (!session) {
+    throw new Error('Vui lòng kiểm tra email để xác nhận tài khoản.');
+  }
+
+  var pzUser = {
+    id: user.id,
+    email: user.email,
+    name: user.user_metadata?.name || user.email,
+    role: 'user'
+  };
+
+  saveSes({
+    mode: 'remote',
+    token: session.access_token,
+    user: pzUser,
+    cachedAt: Date.now()
+  });
+
+  return pzUser;
+}
+
 
   var result;
 
@@ -8066,6 +8138,7 @@ async function remoteAuth(path, body) {
       password: body.password,
      
 options: {
+  emailRedirectTo: 'https://peakzone-43mx.netlify.app/',
   data: {
     name: body.name || body.fullName || '',
     venue: body.venue || '',
