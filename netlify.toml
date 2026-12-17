@@ -1,0 +1,21 @@
+# The PeakZone app lives in the peakzone-deploy folder. Point the build there so
+# only its public/ folder is served and its Netlify Function is deployed.
+# Paths below are relative to the base directory.
+[build]
+  base = "peakzone-deploy"
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+
+[[headers]]
+  for = "/config.js"
+  [headers.values]
+    Cache-Control = "no-cache"
