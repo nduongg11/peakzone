@@ -1,0 +1,7 @@
+{
+  "name": "peakzone-deploy",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=18" },
+  "dependencies": { "@supabase/supabase-js": "^2.45.0" }
+}
