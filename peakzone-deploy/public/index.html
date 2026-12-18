@@ -8051,7 +8051,7 @@ function netErr(e) {
     ? e
     : new Error('Không kết nối được máy chủ.');
 }
-  async function remoteAuth(path, body) {
+   async function remoteAuth(path, body) {
     var client = window.supabase.createClient(
       window.PZ_AUTH_CONFIG.supabaseUrl,
       window.PZ_AUTH_CONFIG.supabaseKey
