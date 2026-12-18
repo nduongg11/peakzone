@@ -1,7 +1,8 @@
-/* ===== PeakZone Realtime Sync (Supabase) v1 =====
+/* ===== PeakZone Realtime Sync (Supabase) v2 =====
  * Thêm vào index.html, SAU các script khác, ngay trước </body>:
  *   <script src="/pz-sync.js"></script>
  * Cần: window.supabase (đã có), window.PZ_AUTH_CONFIG.supabaseUrl/supabaseKey, và đã chạy supabase_sync.sql.
+ * v2: thêm màn hình chào (Chủ sân đăng nhập / Vận động viên / Khán giả nhập mã giải).
  */
 (function () {
   'use strict';
@@ -367,10 +368,11 @@
     return r;
   };
 
+  // Mã giải chỉ lấy từ link (?t=...). Link chung không có mã sẽ hiện màn hình chào.
   function getCode() {
-    let c = q.get('t');
-    if (c && CODE_RE.test(c)) LS.setItem('pz_sync_code', c); else c = LS.getItem('pz_sync_code');
-    return c && CODE_RE.test(c) ? c : null;
+    const c = q.get('t');
+    if (c && CODE_RE.test(c)) { LS.setItem('pz_sync_code', c); return c; }
+    return null;
   }
 
   /* ---- Chỉ báo trạng thái ---- */
@@ -378,7 +380,7 @@
     let p = document.getElementById('pz-sync-pill');
     if (p) return p;
     const st = document.createElement('style');
-    st.textContent = '#pz-sync-pill{position:fixed;left:12px;bottom:12px;z-index:60;display:flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;border:1px solid #334155;background:#0d1526;color:#e2e8f0;font:700 11px Inter,system-ui,sans-serif;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.4)}#pz-sync-pill i{width:8px;height:8px;border-radius:50%;display:inline-block}@media(max-width:1023px){#pz-sync-pill{bottom:68px}}';
+    st.textContent = '#pz-sync-pill{position:fixed;left:12px;bottom:12px;z-index:9999;display:flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;border:1px solid #334155;background:#0d1526;color:#e2e8f0;font:700 11px Inter,system-ui,sans-serif;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.4)}#pz-sync-pill i{width:8px;height:8px;border-radius:50%;display:inline-block}@media(max-width:1023px){#pz-sync-pill{bottom:68px}}';
     document.head.appendChild(st);
     p = document.createElement('button');
     p.id = 'pz-sync-pill'; p.type = 'button';
@@ -475,6 +477,7 @@
         '<div>Trạng thái: <b class="text-white">' + esc(E.status) + '</b>' + (E.detail ? ' · <span class="text-amber-300">' + esc(E.detail) + '</span>' : '') + ' · phiên bản #' + E.rev + '</div>' +
         (L ? '<div><div class="text-slate-400 mb-1">Link cho khán giả / VĐV (chỉ xem)</div><input readonly value="' + esc(L.pub) + '" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]" onclick="this.select()"></div>' +
           '<div><div class="text-slate-400 mb-1">Link màn hình TV (tự mở bảng điểm)</div><input readonly value="' + esc(L.tv) + '" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]" onclick="this.select()"></div>' +
+          '<div><div class="text-slate-400 mb-1">Mã giải (khán giả / VĐV nhập ở màn hình chào)</div><input readonly value="' + esc(E.shareCode) + '" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]" onclick="this.select()"></div>' +
           '<div class="flex items-center gap-3"><canvas id="pz-sync-qr" class="rounded-lg bg-white p-1"></canvas><span class="text-slate-400">Quét QR để mở link khán giả.</span></div>'
           : '<div class="text-amber-300">Chưa có mã chia sẻ. Hãy đồng bộ ít nhất một lần.</div>') +
         '<div class="text-slate-500">Nhiều điện thoại trọng tài cùng đăng nhập tài khoản này đều ghi được; thay đổi được gộp theo từng trận.</div></div>',
@@ -491,6 +494,85 @@
     get engine() { return engine; }
   };
 
+  /* ---- Màn hình chào: chọn vai trò ---- */
+  function landing(sb) {
+    return new Promise(resolve => {
+      const inp = 'width:100%;box-sizing:border-box;background:#020617;border:1px solid #334155;border-radius:12px;padding:12px;color:#fff;font:700 15px monospace;text-align:center;margin-bottom:8px';
+      const btn = 'width:100%;padding:12px;border-radius:12px;font-weight:900;font-size:14px;cursor:pointer;margin-top:8px;';
+      const box = document.createElement('div');
+      box.style.cssText = 'position:fixed;inset:0;z-index:2000;background:#060b14;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto;font-family:Inter,system-ui,sans-serif';
+      box.innerHTML =
+        '<div style="width:100%;max-width:380px;background:#0d1526;border:1px solid #334155;border-radius:20px;padding:24px;color:#e2e8f0">' +
+        '<div style="font-weight:900;font-size:22px;color:#a3e635">PeakZone</div>' +
+        '<div style="font-size:13px;color:#94a3b8;margin:4px 0 16px">Chọn cách truy cập</div>' +
+        '<button id="pz-l-owner" style="' + btn + 'border:0;background:#a3e635;color:#020617;margin-top:0">Chủ sân / Trọng tài – Đăng nhập</button>' +
+        '<div style="display:flex;gap:8px;margin:14px 0 6px">' +
+        '<button id="pz-l-tab-ath" style="flex:1;padding:8px;border-radius:10px;border:1px solid #a3e635;background:#1a2e05;color:#a3e635;font-weight:800;font-size:12px;cursor:pointer">Vận động viên</button>' +
+        '<button id="pz-l-tab-fan" style="flex:1;padding:8px;border-radius:10px;border:1px solid #475569;background:transparent;color:#cbd5e1;font-weight:800;font-size:12px;cursor:pointer">Khán giả</button></div>' +
+        '<input id="pz-l-code" placeholder="Mã giải" autocomplete="off" autocapitalize="off" style="' + inp + '">' +
+        '<input id="pz-l-ph" placeholder="4 số cuối SĐT của bạn" inputmode="numeric" maxlength="4" style="' + inp + '">' +
+        '<div id="pz-l-err" style="color:#f87171;font-size:12px;min-height:18px"></div>' +
+        '<button id="pz-l-go" style="' + btn + 'border:0;background:#38bdf8;color:#020617;margin-top:0">Vào giải</button>' +
+        '</div>';
+      document.body.appendChild(box);
+      const $ = id => box.querySelector(id);
+      let role = 'ath';
+      const setRole = r => {
+        role = r;
+        $('#pz-l-ph').style.display = r === 'ath' ? '' : 'none';
+        $('#pz-l-tab-ath').style.background = r === 'ath' ? '#1a2e05' : 'transparent';
+        $('#pz-l-tab-fan').style.background = r === 'fan' ? '#1a2e05' : 'transparent';
+        $('#pz-l-tab-ath').style.borderColor = r === 'ath' ? '#a3e635' : '#475569';
+        $('#pz-l-tab-fan').style.borderColor = r === 'fan' ? '#a3e635' : '#475569';
+        $('#pz-l-go').textContent = r === 'ath' ? 'Vào với tư cách VĐV' : 'Xem giải (khán giả)';
+      };
+      setRole('ath');
+      $('#pz-l-tab-ath').onclick = () => setRole('ath');
+      $('#pz-l-tab-fan').onclick = () => setRole('fan');
+      $('#pz-l-owner').onclick = () => {
+        try { sessionStorage.setItem('pz_role_chosen', 'owner'); sessionStorage.removeItem('pz_roles_public'); } catch (e) { /* ignore */ }
+        box.remove(); resolve();
+      };
+      const go = $('#pz-l-go'), err = $('#pz-l-err');
+      const submit = async () => {
+        const c = $('#pz-l-code').value.trim(), p4 = $('#pz-l-ph').value.trim();
+        err.textContent = '';
+        if (!CODE_RE.test(c)) { err.textContent = 'Mã giải không hợp lệ.'; return; }
+        if (role === 'ath' && !/^\d{4}$/.test(p4)) { err.textContent = 'Nhập đúng 4 số cuối SĐT.'; return; }
+        go.disabled = true; const old = go.textContent; go.textContent = 'Đang kiểm tra…';
+        try {
+          const r = await sb.from('pz_public').select('payload').eq('share_code', c).maybeSingle();
+          if (r.error) throw r.error;
+          if (!r.data) throw new Error('Sai mã giải. Hãy hỏi ban tổ chức.');
+          if (role === 'ath') {
+            const found = ((r.data.payload && r.data.payload.events) || []).some(ev =>
+              ((ev.data && ev.data.teams) || []).some(t => String(t.phone || '') === p4));
+            if (!found) throw new Error('Không tìm thấy VĐV có 4 số cuối này trong giải.');
+          }
+          location.href = location.origin + location.pathname + '?mode=public&t=' + c + (role === 'ath' ? '&ath=' + p4 : '');
+        } catch (e) {
+          err.textContent = (e && e.message) || String(e);
+          go.disabled = false; go.textContent = old;
+        }
+      };
+      go.onclick = submit;
+      box.addEventListener('keydown', ev => { if (ev.key === 'Enter') submit(); });
+    });
+  }
+
+  // Hiện màn hình chào khi: không phải link khán giả, link không có mã, chưa đăng nhập Supabase
+  async function gateLanding() {
+    try {
+      if (PUBLIC || q.get('t')) return;
+      if (sessionStorage.getItem('pz_role_chosen') === 'owner') return;
+      if (!cfg.supabaseUrl || !cfg.supabaseKey || !window.supabase) return;
+      const sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseKey);
+      const s = await sb.auth.getSession();
+      if (s && s.data && s.data.session) return;
+      await landing(sb);
+    } catch (e) { /* ignore */ }
+  }
+
   /* ---- Khởi động sau khi App.init (và đăng nhập) xong ---- */
   async function boot() {
     if (!cfg.supabaseUrl || !cfg.supabaseKey || !window.supabase) {
@@ -503,7 +585,11 @@
     };
     if (PUBLIC) {
       const code = getCode();
-      if (!code) { App.toast('Link thiếu mã giải. Nhờ ban tổ chức gửi lại link.', 'warning'); return; }
+      if (!code) {
+        // Link khán giả thiếu mã → quay về màn hình chào
+        try { sessionStorage.removeItem('pz_roles_public'); sessionStorage.removeItem('pz_role_chosen'); } catch (e) { /* ignore */ }
+        location.href = location.pathname; return;
+      }
       showLoading();
       engine = createEngine(Object.assign({ mode: 'public', code }, common));
     } else {
@@ -517,6 +603,17 @@
     ensurePill();
     await engine.start();
     window.addEventListener('online', () => { engine.pull(true); if (engine.E.dirty) engine.push(); });
+
+    // Lời chào cho VĐV (vào từ màn hình chào bằng 4 số cuối SĐT)
+    const ath = q.get('ath');
+    if (PUBLIC && ath && /^\d{4}$/.test(ath)) {
+      LS.setItem('pz_athlete_phone4', ath);
+      setTimeout(() => {
+        const t = ((PZV10.current().data || {}).teams || []).find(x => String(x.phone) === ath);
+        if (t) App.toast('Xin chào ' + (t.name || 'vận động viên'), 'success');
+      }, 1500);
+    }
+
     if (PUBLIC && q.get('tv') === '1') {
       App.openTvScoreboardMode();
       App.toggleTvAutoCycle();
@@ -525,6 +622,7 @@
 
   const init0 = App.init.bind(App);
   App.init = async function () {
+    await gateLanding();
     const r = await init0();
     try { await boot(); } catch (e) { console.warn('[PZSync]', e); hideLoading(); }
     return r;
