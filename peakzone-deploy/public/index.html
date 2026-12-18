@@ -7018,8 +7018,14 @@
 
       /* ===================== 1. REFEREE MOBILE MODE ===================== */
       renderReferee() {
-        const matches = (App.state.matches || []).filter(m => m.teamA && m.teamB && m.status !== 'done');
-        const allMatches = (App.state.matches || []).filter(m => m.teamA && m.teamB);
+        const norm = m => Object.assign({}, m, {
+  teamA: m.teamA || m.t1Id,
+  teamB: m.teamB || m.t2Id,
+  scoreA: m.scoreA != null ? m.scoreA : m.s1,
+  scoreB: m.scoreB != null ? m.scoreB : m.s2
+});
+const allMatches = (App.state.matches || []).map(norm).filter(m => m.teamA && m.teamB);
+const matches = allMatches.filter(m => m.status !== 'done' && m.status !== 'finished');
         const list = matches.length ? matches : allMatches;
         if (!this.ref.matchId && list.length) this.loadRefMatch(list[0].id);
         const m = allMatches.find(x => x.id === this.ref.matchId);
