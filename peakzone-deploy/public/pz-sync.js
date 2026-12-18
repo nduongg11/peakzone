@@ -358,6 +358,25 @@
   const CODE_RE = /^[a-z0-9]{6,32}$/i;
   const esc = s => (typeof Utils !== 'undefined' ? Utils.esc(s) : String(s == null ? '' : s));
 
+  // Giữ các trường thu phí (QR, số tiền, đã thu) khi app chuẩn hóa dữ liệu
+  const PAY_KEYS = ['payQr', 'payFee', 'payInfo', 'payPaid'];
+  try {
+    if (typeof normalizeState === 'function' && !normalizeState.__pz) {
+      const ns0 = normalizeState;
+      const ns1 = function (s) {
+        const out = ns0.apply(this, arguments);
+        const src = s && s.tournament;
+        if (out && src) {
+          out.tournament = out.tournament || {};
+          PAY_KEYS.forEach(k => { if (src[k] !== undefined) out.tournament[k] = src[k]; });
+        }
+        return out;
+      };
+      ns1.__pz = true;
+      window.normalizeState = ns1;
+    }
+  } catch (e) { /* ignore */ }
+
   let engine = null, choice = null, pendingRender = false, loadingEl = null;
 
   // Mỗi lần lưu cục bộ (sau khi engine sẵn sàng) → đánh dấu cần gửi lên cloud
@@ -590,13 +609,13 @@
     location.href = location.pathname;
   }
 
-  function overlay(html) {
+  function overlay(html, maxW) {
     const box = document.createElement('div');
     box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(6,11,20,.96);display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto;font-family:Inter,system-ui,sans-serif';
     ['visibility:visible', 'opacity:1', 'pointer-events:auto', 'display:flex'].forEach(p => {
       const kv = p.split(':'); box.style.setProperty(kv[0], kv[1], 'important');
     });
-    box.innerHTML = '<div style="width:100%;max-width:380px;background:#0d1526;border:1px solid #334155;border-radius:20px;padding:24px;color:#e2e8f0">' + html + '</div>';
+    box.innerHTML = '<div style="width:100%;max-width:' + (maxW || 380) + 'px;background:#0d1526;border:1px solid #334155;border-radius:20px;padding:24px;color:#e2e8f0;max-height:92vh;overflow:auto">' + html + '</div>';
     document.body.appendChild(box);
     return box;
   }
@@ -704,6 +723,142 @@
     enhanceLogin();
   }
 
+  /* ---- Thu phí VĐV: chủ sân up QR + đánh dấu đã thu; VĐV xem QR và trạng thái ---- */
+  const moneyVN = n => (Number(n) || 0).toLocaleString('vi-VN') + ' đ';
+  const teamName = tm => {
+    try { if (window.V9Suite && V9Suite.getTeamName) { const n = V9Suite.getTeamName(tm.id); if (n) return n; } } catch (e) { /* ignore */ }
+    return tm.name || tm.id || 'Đội';
+  };
+  const safeImg = s => (typeof s === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(s)) ? s : '';
+
+  // Nén ảnh QR để nhẹ (tối đa ~90KB) vì dữ liệu được đồng bộ qua cloud
+  function fileToJpeg(file, maxSide, maxBytes) {
+    return new Promise((res, rej) => {
+      const url = URL.createObjectURL(file), img = new Image();
+      img.onload = () => {
+        let side = maxSide, qual = 0.92, out = '';
+        for (let i = 0; i < 8; i++) {
+          const k = Math.min(1, side / Math.max(img.width, img.height));
+          const c = document.createElement('canvas');
+          c.width = Math.max(1, Math.round(img.width * k)); c.height = Math.max(1, Math.round(img.height * k));
+          const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+          out = c.toDataURL('image/jpeg', qual);
+          if (out.length * 0.75 <= maxBytes) break;
+          qual = Math.max(0.5, qual - 0.1); side = Math.round(side * 0.85);
+        }
+        URL.revokeObjectURL(url); res(out);
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('Không đọc được ảnh.')); };
+      img.src = url;
+    });
+  }
+
+  function showPayOwner() {
+    if (window.PZRoles && !PZRoles.isOwner()) return App.toast('Chỉ Chủ sân quản lý thu phí.', 'warning');
+    const d = PZV10.current().data, t = d.tournament || {}, teams = d.teams || [];
+    const paid = Object.assign({}, t.payPaid || {});
+    let qr = safeImg(t.payQr);
+    const rows = teams.map(tm =>
+      '<label style="display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid #1e293b;font-size:13px">' +
+      '<input type="checkbox" data-id="' + esc(tm.id) + '"' + (paid[tm.id] ? ' checked' : '') + '>' +
+      '<span style="flex:1">' + esc(teamName(tm)) + '</span>' +
+      '<span style="color:#64748b;font-size:11px">' + esc(String(tm.phone || '').slice(-4)) + '</span></label>').join('');
+    const box = overlay(
+      '<div style="font-weight:900;font-size:20px;color:#a3e635">Thu phí vận động viên</div>' +
+      '<div style="font-size:12px;color:#94a3b8;margin:4px 0 12px">Tải mã QR ngân hàng. VĐV đăng nhập bằng tài khoản VĐV sẽ thấy QR, số tiền và nội dung chuyển khoản.</div>' +
+      '<div style="display:flex;gap:12px;align-items:center;margin-bottom:10px">' +
+      '<img id="pz-p-img" alt="QR" style="width:110px;height:110px;object-fit:contain;background:#fff;border-radius:10px;display:none">' +
+      '<div style="flex:1"><input id="pz-p-file" type="file" accept="image/*" style="font-size:12px;color:#cbd5e1;width:100%">' +
+      '<button id="pz-p-del" type="button" style="margin-top:6px;background:transparent;border:1px solid #475569;color:#cbd5e1;border-radius:8px;padding:5px 10px;font-size:11px;cursor:pointer">Xóa QR</button></div></div>' +
+      '<input id="pz-p-fee" inputmode="numeric" placeholder="Phí mỗi đội/VĐV (VNĐ), ví dụ 200000" style="' + FIELD + '">' +
+      '<textarea id="pz-p-info" rows="2" placeholder="Ngân hàng - Số tài khoản - Chủ tài khoản (hiển thị cho VĐV)" style="' + FIELD + ';resize:vertical"></textarea>' +
+      '<div style="font-weight:800;font-size:13px;margin:6px 0 2px">Đánh dấu đã thu</div>' +
+      '<div id="pz-p-list" style="max-height:30vh;overflow:auto">' + (rows || '<div style="color:#94a3b8;font-size:12px;padding:8px 0">Chưa có đội nào.</div>') + '</div>' +
+      '<div id="pz-p-total" style="font-size:12px;color:#a3e635;margin:8px 0 2px"></div>' +
+      '<div id="pz-p-msg" style="font-size:12px;min-height:16px;color:#f87171"></div>' +
+      '<button id="pz-p-save" style="' + BTN + 'background:#a3e635;color:#020617">Lưu</button>' +
+      '<button id="pz-p-close" style="' + BTN + 'background:transparent;border:1px solid #475569;color:#cbd5e1;font-weight:700">Đóng</button>', 460);
+    const $ = id => box.querySelector(id);
+    const img = $('#pz-p-img'), fee = $('#pz-p-fee'), info = $('#pz-p-info'), msg = $('#pz-p-msg');
+    fee.value = t.payFee || ''; info.value = t.payInfo || '';
+    const showImg = () => { if (qr) { img.src = qr; img.style.display = ''; } else { img.removeAttribute('src'); img.style.display = 'none'; } };
+    const totals = () => {
+      const f = parseInt(String(fee.value).replace(/\D/g, ''), 10) || 0;
+      const n = teams.filter(tm => paid[tm.id]).length;
+      $('#pz-p-total').textContent = 'Đã thu ' + n + '/' + teams.length + ' đội · ' + moneyVN(n * f);
+    };
+    showImg(); totals();
+    fee.oninput = totals;
+    $('#pz-p-list').onchange = e => {
+      const id = e.target && e.target.getAttribute && e.target.getAttribute('data-id');
+      if (id == null) return;
+      if (e.target.checked) paid[id] = 1; else delete paid[id];
+      totals();
+    };
+    $('#pz-p-file').onchange = async e => {
+      const f = e.target.files && e.target.files[0]; if (!f) return;
+      msg.style.color = '#94a3b8'; msg.textContent = 'Đang xử lý ảnh…';
+      try { qr = await fileToJpeg(f, 720, 90000); showImg(); msg.textContent = ''; }
+      catch (er) { msg.style.color = '#f87171'; msg.textContent = emsg(er); }
+    };
+    $('#pz-p-del').onclick = () => { qr = ''; showImg(); };
+    $('#pz-p-close').onclick = () => box.remove();
+    $('#pz-p-save').onclick = async () => {
+      const apply = tt => {
+        tt.payQr = qr;
+        tt.payFee = parseInt(String(fee.value).replace(/\D/g, ''), 10) || 0;
+        tt.payInfo = info.value.trim().slice(0, 300);
+        tt.payPaid = paid;
+      };
+      try {
+        const cur = PZV10.current().data; cur.tournament = cur.tournament || {}; apply(cur.tournament);
+        App.state.tournament = App.state.tournament || {}; apply(App.state.tournament);
+        await App.persist(false);
+        if (engine) engine.markDirty();
+        App.toast('Đã lưu thông tin thu phí.', 'success');
+        box.remove();
+      } catch (er) { msg.style.color = '#f87171'; msg.textContent = emsg(er); }
+    };
+  }
+
+  function showPayAth() {
+    const d = PZV10.current().data || {}, t = d.tournament || {}, ath = q.get('ath') || '';
+    const mine = (d.teams || []).filter(x => String(x.phone || '') === ath);
+    const paid = t.payPaid || {}, fee = Number(t.payFee) || 0, qr = safeImg(t.payQr);
+    let html = '<div style="font-weight:900;font-size:20px;color:#a3e635">Nộp phí tham gia giải</div>';
+    if (!qr && !fee && !t.payInfo) {
+      html += '<div style="font-size:13px;color:#94a3b8;margin:10px 0">Ban tổ chức chưa cập nhật thông tin thu phí.</div>';
+    } else {
+      if (qr) html += '<div style="text-align:center;margin:12px 0"><img src="' + qr + '" alt="QR thanh toán" style="max-width:100%;max-height:300px;background:#fff;border-radius:12px"></div>';
+      if (fee) html += '<div style="font-size:15px;font-weight:800;margin:6px 0">Số tiền: <span style="color:#a3e635">' + moneyVN(fee) + '</span></div>';
+      if (t.payInfo) html += '<div style="font-size:13px;color:#cbd5e1;white-space:pre-wrap;margin-bottom:8px">' + esc(t.payInfo) + '</div>';
+    }
+    mine.forEach(tm => {
+      const ok = !!paid[tm.id];
+      html += '<div style="border:1px solid #334155;border-radius:12px;padding:10px;margin-top:8px;font-size:13px">' +
+        '<div style="font-weight:800">' + esc(teamName(tm)) + '</div>' +
+        '<div style="color:' + (ok ? '#4ade80' : '#fbbf24') + ';font-weight:800;margin:2px 0">' + (ok ? '✓ Đã thu phí' : 'Chưa thu phí') + '</div>' +
+        (ok ? '' : '<div style="color:#94a3b8">Nội dung chuyển khoản: <b style="color:#fff">' + esc(teamName(tm) + ' ' + ath) + '</b></div>') + '</div>';
+    });
+    html += '<button id="pz-pa-close" style="' + BTN + 'background:transparent;border:1px solid #475569;color:#cbd5e1;font-weight:700;margin-top:12px">Đóng</button>';
+    const box = overlay(html, 420);
+    box.querySelector('#pz-pa-close').onclick = () => box.remove();
+  }
+
+  function ensurePayBtn() {
+    const isAth = PUBLIC && /^\d{4}$/.test(q.get('ath') || '');
+    if (PUBLIC && !isAth) return;
+    if (document.getElementById('pz-pay-btn')) return;
+    const st = document.createElement('style');
+    st.textContent = '#pz-pay-btn{position:fixed;left:12px;bottom:52px;z-index:9999;padding:6px 11px;border-radius:999px;border:1px solid #365314;background:#1a2e05;color:#a3e635;font:700 11px Inter,system-ui,sans-serif;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.4)}@media(max-width:1023px){#pz-pay-btn{bottom:108px}}';
+    document.head.appendChild(st);
+    const b = document.createElement('button');
+    b.id = 'pz-pay-btn'; b.type = 'button';
+    b.textContent = isAth ? '💳 Nộp phí' : '💰 Thu phí';
+    b.onclick = () => (isAth ? showPayAth() : showPayOwner());
+    document.body.appendChild(b);
+  }
+
   /* ---- Khởi động sau khi App.init (và đăng nhập) xong ---- */
   async function boot() {
     if (!cfg.supabaseUrl || !cfg.supabaseKey || !window.supabase) {
@@ -732,6 +887,7 @@
       engine = createEngine(Object.assign({ mode: 'owner', uid: session.user.id }, common));
     }
     ensurePill();
+    ensurePayBtn();
     await engine.start();
     window.addEventListener('online', () => { engine.pull(true); if (engine.E.dirty) engine.push(); });
 
