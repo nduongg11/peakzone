@@ -1,0 +1,532 @@
+/* ===== PeakZone Realtime Sync (Supabase) v1 =====
+ * Thêm vào index.html, SAU các script khác, ngay trước </body>:
+ *   <script src="/pz-sync.js"></script>
+ * Cần: window.supabase (đã có), window.PZ_AUTH_CONFIG.supabaseUrl/supabaseKey, và đã chạy supabase_sync.sql.
+ */
+(function () {
+  'use strict';
+
+  /*CORE-START*/
+  const isObj = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+  const clone = x => (x === undefined ? undefined : JSON.parse(JSON.stringify(x)));
+
+  // So sánh sâu, không phụ thuộc thứ tự khóa (jsonb của Postgres đổi thứ tự khóa)
+  function eq(a, b) {
+    if (a === b) return true;
+    if (typeof a !== typeof b || a === null || b === null) return false;
+    if (Array.isArray(a)) {
+      if (!Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!eq(a[i], b[i])) return false;
+      return true;
+    }
+    if (typeof a === 'object') {
+      if (Array.isArray(b)) return false;
+      const ka = Object.keys(a).filter(k => a[k] !== undefined);
+      const kb = Object.keys(b).filter(k => b[k] !== undefined);
+      if (ka.length !== kb.length) return false;
+      for (const k of ka) if (!eq(a[k], b[k])) return false;
+      return true;
+    }
+    return typeof a === 'number' && a !== a && b !== b;
+  }
+
+  const idOf = x => (isObj(x) ? (x.id !== undefined ? x.id : x.eventId) : undefined);
+  const isIdArr = a => Array.isArray(a) && a.every(x => idOf(x) !== undefined);
+
+  // Gộp 3 chiều: base = lần đồng bộ trước, l = máy này, r = cloud.
+  // Mỗi trận/đội/sự kiện gộp theo id; xung đột cùng một trường thì máy này thắng.
+  function merge3(b, l, r) {
+    if (eq(l, r)) return l;
+    if (eq(l, b)) return r;
+    if (eq(r, b)) return l;
+    if (isObj(l) && isObj(r)) {
+      const bb = isObj(b) ? b : {};
+      const out = {};
+      new Set(Object.keys(l).concat(Object.keys(r))).forEach(k => {
+        const v = merge3(bb[k], l[k], r[k]);
+        if (v !== undefined) out[k] = v;
+      });
+      return out;
+    }
+    if (isIdArr(l) && isIdArr(r)) {
+      const toMap = a => { const m = new Map(); a.forEach(x => m.set(idOf(x), x)); return m; };
+      const B = isIdArr(b) ? toMap(b) : new Map(), L = toMap(l), R = toMap(r);
+      const ids = Array.from(L.keys()).concat(Array.from(R.keys()).filter(k => !L.has(k)));
+      const out = [];
+      ids.forEach(id => {
+        const bi = B.get(id), li = L.get(id), ri = R.get(id);
+        if (li === undefined) { if (bi !== undefined && eq(ri, bi)) return; out.push(ri); }
+        else if (ri === undefined) { if (bi !== undefined && eq(li, bi)) return; out.push(li); }
+        else out.push(merge3(bi, li, ri));
+      });
+      return out;
+    }
+    return l;
+  }
+
+  // Bỏ các trường đổi theo từng máy/từng lần lưu (nếu không sẽ đồng bộ qua lại vô hạn)
+  function stripEnv(env) {
+    const e = clone(env) || {};
+    return {
+      events: (e.events || []).map(ev => {
+        delete ev.updatedAt;
+        if (ev.data && ev.data.tournament) ev.data.tournament.logoDataUrl = '';
+        return ev;
+      }),
+      globalCourts: e.globalCourts || []
+    };
+  }
+
+  // Bản công khai cho khán giả/TV: bỏ SĐT (chỉ giữ 4 số cuối để VĐV đăng nhập), ghi chú, nhật ký, VĐV lẻ
+  function publicEnv(env) {
+    const e = stripEnv(env);
+    e.events.forEach(ev => {
+      const d = ev.data || {};
+      d.auditLogs = []; d.drawHistory = []; d.singles = []; d.partnerPairs = []; d.drawPreview = null;
+      (d.teams || []).forEach(t => {
+        t.phone = String(t.phone || '').replace(/\D/g, '').slice(-4);
+        t.notes = ''; t.paymentNote = '';
+      });
+      const cut = m => { if (m) m.history = []; };
+      (d.matches || []).forEach(cut);
+      if (d.knockout) {
+        [].concat(d.knockout.qf || [], d.knockout.sf || [], [d.knockout.third, d.knockout.f]).forEach(cut);
+      }
+    });
+    return e;
+  }
+
+  const validEnv = env => !!env && Array.isArray(env.events) && env.events.length > 0 &&
+    env.events.every(e => e && e.eventId && e.data && Array.isArray(e.data.teams) && Array.isArray(e.data.matches));
+
+  const summarize = env => {
+    const s = { events: 0, teams: 0, matches: 0 };
+    ((env && env.events) || []).forEach(e => {
+      s.events++; s.teams += ((e.data && e.data.teams) || []).length; s.matches += ((e.data && e.data.matches) || []).length;
+    });
+    return s;
+  };
+
+  function createEngine(D) {
+    const sb = D.sb, App = D.App, PZV10 = D.PZV10, ls = D.ls;
+    const E = {
+      mode: D.mode, uid: D.uid || null, code: D.code || null, shareCode: D.code || null,
+      rev: 0, base: null, dirty: false, applying: false, ready: false,
+      status: 'init', detail: '', lastOk: 0, channel: null
+    };
+    const K = k => 'pz_sync_' + (E.uid || 'pub') + '_' + k;
+    const debounceMs = D.debounceMs == null ? 600 : D.debounceMs;
+    let pushTimer = null, pullTimer = null, pollTimer = null, retryTimer = null, startTimer = null;
+    let pushing = false, pullBusy = false, pullAgain = false, pullFull = false, nextLight = true;
+
+    const say = (st, detail) => {
+      E.status = st; E.detail = detail || '';
+      if (st === 'ok') E.lastOk = Date.now();
+      if (D.onStatus) D.onStatus(E);
+    };
+    const errMsg = e => (e && (e.message || e.error_description)) || String(e);
+    const target = () => E.mode === 'owner'
+      ? { table: 'pz_sync', col: 'owner_id', val: E.uid }
+      : { table: 'pz_public', col: 'share_code', val: E.code };
+    const localEnv = () => stripEnv(PZV10.pack());
+    const setDirty = v => { E.dirty = !!v; ls.setItem(K('dirty'), v ? '1' : '0'); };
+
+    function markDirty() {
+      if (E.mode !== 'owner' || E.applying) return;
+      setDirty(true); say('pending');
+      clearTimeout(pushTimer);
+      pushTimer = setTimeout(() => { push(); }, debounceMs);
+    }
+
+    function retryLater() {
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => { if (E.dirty && E.ready) push(); else pull(true); }, D.retryMs || 5000);
+    }
+
+    // Ghi dữ liệu cloud vào máy này (giữ nguyên nội dung đang xem và logo cục bộ)
+    async function applyEnvelope(env) {
+      if (!validEnv(env)) throw new Error('Dữ liệu không hợp lệ');
+      E.applying = true;
+      try {
+        const logos = {};
+        (PZV10.events || []).forEach(e => {
+          const l = e.data && e.data.tournament && e.data.tournament.logoDataUrl;
+          if (l) logos[e.eventId] = l;
+        });
+        const keep = PZV10.activeEventId;
+        const events = clone(env.events);
+        events.forEach(e => {
+          const l = logos[e.eventId];
+          if (l && e.data) { e.data.tournament = e.data.tournament || {}; if (!e.data.tournament.logoDataUrl) e.data.tournament.logoDataUrl = l; }
+        });
+        PZV10.events = events;
+        PZV10.globalCourts = clone(env.globalCourts || []);
+        const ids = events.map(e => e.eventId);
+        PZV10.activeEventId = ids.indexOf(keep) >= 0 ? keep : ids[0];
+        App.state = D.normalizeState(clone(PZV10.current().data));
+        await App.persist(false);
+        if (D.refresh) D.refresh();
+      } finally { E.applying = false; }
+    }
+
+    async function integrate(row) {
+      const remote = row.payload;
+      if (!validEnv(remote)) throw new Error('Dữ liệu cloud không hợp lệ');
+      if (E.mode === 'public') { await applyEnvelope(remote); E.rev = row.rev; return; }
+      const local = localEnv();
+      const merged = merge3(E.base || undefined, local, remote);
+      if (!eq(merged, local)) await applyEnvelope(merged);
+      E.rev = row.rev; E.base = clone(remote);
+      if (eq(localEnv(), remote)) setDirty(false); else markDirty();
+    }
+
+    async function push() {
+      if (E.mode !== 'owner' || !E.ready || pushing) return;
+      pushing = true;
+      try {
+        for (let i = 0; i < 8; i++) {
+          const local = localEnv();
+          if (E.base && eq(local, E.base)) { setDirty(false); say('ok'); return; }
+          say('sending');
+          const res = await sb.rpc('pz_push', { p_payload: local, p_public: publicEnv(local), p_base_rev: E.rev, p_device: D.device });
+          if (res.error) throw res.error;
+          const out = res.data || {};
+          if (out.ok) {
+            E.rev = out.rev; E.base = local; E.shareCode = out.share_code || E.shareCode;
+            ls.setItem(K('linked'), '1');
+            if (eq(localEnv(), local)) { setDirty(false); say('ok'); return; }
+            continue; // có thay đổi mới trong lúc gửi → gửi tiếp
+          }
+          // Xung đột: thiết bị khác đã ghi bản mới hơn → gộp rồi gửi lại
+          const r = await sb.from('pz_sync').select('rev,payload').eq('owner_id', E.uid).maybeSingle();
+          if (r.error) throw r.error;
+          if (!r.data) { E.rev = 0; E.base = null; continue; }
+          if (!validEnv(r.data.payload)) throw new Error('Dữ liệu cloud không hợp lệ');
+          const merged = merge3(E.base || undefined, localEnv(), r.data.payload);
+          await applyEnvelope(merged);
+          E.rev = r.data.rev; E.base = clone(r.data.payload);
+        }
+        say('offline', 'Xung đột kéo dài, sẽ thử lại');
+        retryLater();
+      } catch (e) {
+        setDirty(true); say('offline', errMsg(e)); retryLater();
+      } finally { pushing = false; }
+    }
+
+    async function pullOnce(light) {
+      const T = target();
+      if (light) {
+        const h = await sb.from(T.table).select('rev').eq(T.col, T.val).maybeSingle();
+        if (h.error) throw h.error;
+        if (!h.data) { if (E.mode === 'public') say('notfound'); return; }
+        if (h.data.rev <= E.rev) { if (E.status === 'offline' || E.status === 'connecting') say('ok'); return; }
+      }
+      const r = await sb.from(T.table).select('rev,payload,share_code').eq(T.col, T.val).maybeSingle();
+      if (r.error) throw r.error;
+      if (!r.data) { if (E.mode === 'public') say('notfound'); return; }
+      if (r.data.rev <= E.rev) { if (E.status === 'offline' || E.status === 'connecting') say('ok'); return; }
+      await integrate(r.data);
+      E.shareCode = r.data.share_code || E.shareCode;
+      if (E.status !== 'pending' && E.status !== 'sending') say('ok');
+    }
+
+    async function pull(light) {
+      if (pullBusy) { pullAgain = true; if (!light) pullFull = true; return; }
+      pullBusy = true;
+      try {
+        let l = !!light;
+        do {
+          pullAgain = false;
+          if (pullFull) { l = false; pullFull = false; }
+          await pullOnce(l); l = false;
+        } while (pullAgain);
+      } catch (e) { say('offline', errMsg(e)); retryLater(); }
+      finally { pullBusy = false; }
+    }
+
+    function schedulePull(light) {
+      if (!light) nextLight = false;
+      clearTimeout(pullTimer);
+      pullTimer = setTimeout(() => { const l = nextLight; nextLight = true; pull(l); }, D.pullDelayMs == null ? 120 : D.pullDelayMs);
+    }
+
+    function subscribe() {
+      if (E.channel) return;
+      const T = target();
+      E.channel = sb.channel('pz-' + (E.uid || E.code) + '-' + D.device)
+        .on('postgres_changes', { event: '*', schema: 'public', table: T.table, filter: T.col + '=eq.' + T.val }, p => {
+          const n = p && p.new;
+          if (n && n.updated_by === D.device) return;
+          if (n && typeof n.rev === 'number' && n.rev <= E.rev) return;
+          schedulePull(false);
+        })
+        .subscribe(st => {
+          E.rt = st;
+          if (st === 'SUBSCRIBED') schedulePull(true);
+          else if (st === 'CHANNEL_ERROR' || st === 'TIMED_OUT' || st === 'CLOSED') say('offline', 'Mất kết nối realtime');
+        });
+    }
+
+    function startPoll() {
+      if (pollTimer || D.pollMs === 0) return;
+      pollTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        pull(true);
+      }, D.pollMs || 20000);
+    }
+
+    async function start() {
+      say('connecting');
+      try {
+        if (E.mode === 'public') {
+          await pullOnce(false);
+          E.ready = true;
+        } else {
+          const r = await sb.from('pz_sync').select('rev,payload,share_code').eq('owner_id', E.uid).maybeSingle();
+          if (r.error) throw r.error;
+          const row = r.data;
+          const linked = ls.getItem(K('linked')) === '1', wasDirty = ls.getItem(K('dirty')) === '1';
+          if (!row) {
+            E.rev = 0; E.base = null; E.ready = true;
+            await push();
+          } else {
+            if (!validEnv(row.payload)) throw new Error('Dữ liệu cloud không hợp lệ');
+            E.shareCode = row.share_code;
+            if (!linked) {
+              say('choose');
+              const pick = await D.askSource({ local: summarize(localEnv()), remote: summarize(row.payload) });
+              if (pick === 'cloud') {
+                if (D.backupLocal) await D.backupLocal();
+                await applyEnvelope(row.payload);
+                E.rev = row.rev; E.base = clone(row.payload);
+                ls.setItem(K('linked'), '1'); setDirty(false); E.ready = true;
+              } else {
+                E.rev = row.rev; E.base = null; ls.setItem(K('linked'), '1'); E.ready = true;
+                await push();
+              }
+            } else if (wasDirty) {
+              // Còn thay đổi chưa gửi từ phiên trước: gộp, máy này ưu tiên
+              const merged = merge3(undefined, localEnv(), row.payload);
+              await applyEnvelope(merged);
+              E.rev = row.rev; E.base = clone(row.payload); E.ready = true; markDirty();
+            } else {
+              await applyEnvelope(row.payload);
+              E.rev = row.rev; E.base = clone(row.payload); E.ready = true; setDirty(false);
+            }
+          }
+        }
+        subscribe(); startPoll();
+        if (E.status === 'connecting' || E.status === 'choose') say('ok');
+      } catch (e) {
+        say('offline', errMsg(e));
+        clearTimeout(startTimer);
+        startTimer = setTimeout(() => { start(); }, D.retryMs || 8000);
+      }
+    }
+
+    function stop() {
+      [pushTimer, pullTimer, retryTimer, startTimer].forEach(clearTimeout);
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = null;
+      if (E.channel && sb.removeChannel) { try { sb.removeChannel(E.channel); } catch (e) { /* ignore */ } }
+      E.channel = null;
+    }
+
+    async function syncNow() { await pull(false); if (E.dirty) await push(); }
+
+    return { E, start, stop, markDirty, syncNow, push, pull, localEnv, applyEnvelope };
+  }
+  /*CORE-END*/
+
+  /* ================= Phần chạy trên trình duyệt ================= */
+  if (typeof window === 'undefined' || typeof App === 'undefined') return;
+
+  const cfg = window.PZ_AUTH_CONFIG || {};
+  const q = new URLSearchParams(location.search);
+  let PUBLIC = q.get('mode') === 'public' || q.get('role') === 'fan';
+  try {
+    if (PUBLIC) sessionStorage.setItem('pz_roles_public', '1');
+    else PUBLIC = sessionStorage.getItem('pz_roles_public') === '1';
+  } catch (e) { /* ignore */ }
+
+  const LS = {
+    getItem: k => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    setItem: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* ignore */ } }
+  };
+  const DEVICE = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(36).slice(2);
+  const CODE_RE = /^[a-z0-9]{6,32}$/i;
+  const esc = s => (typeof Utils !== 'undefined' ? Utils.esc(s) : String(s == null ? '' : s));
+
+  let engine = null, choice = null, pendingRender = false, loadingEl = null;
+
+  // Mỗi lần lưu cục bộ (sau khi engine sẵn sàng) → đánh dấu cần gửi lên cloud
+  const save0 = Storage.saveState.bind(Storage);
+  Storage.saveState = async function (s, b) {
+    const r = await save0(s, b);
+    if (engine && engine.E.mode === 'owner' && engine.E.ready && !engine.E.applying) engine.markDirty();
+    return r;
+  };
+
+  function getCode() {
+    let c = q.get('t');
+    if (c && CODE_RE.test(c)) LS.setItem('pz_sync_code', c); else c = LS.getItem('pz_sync_code');
+    return c && CODE_RE.test(c) ? c : null;
+  }
+
+  /* ---- Chỉ báo trạng thái ---- */
+  function ensurePill() {
+    let p = document.getElementById('pz-sync-pill');
+    if (p) return p;
+    const st = document.createElement('style');
+    st.textContent = '#pz-sync-pill{position:fixed;left:12px;bottom:12px;z-index:60;display:flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;border:1px solid #334155;background:#0d1526;color:#e2e8f0;font:700 11px Inter,system-ui,sans-serif;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.4)}#pz-sync-pill i{width:8px;height:8px;border-radius:50%;display:inline-block}@media(max-width:1023px){#pz-sync-pill{bottom:68px}}';
+    document.head.appendChild(st);
+    p = document.createElement('button');
+    p.id = 'pz-sync-pill'; p.type = 'button';
+    p.onclick = () => onPill();
+    document.body.appendChild(p);
+    return p;
+  }
+  function paint(E) {
+    const live = E.mode === 'public';
+    const map = {
+      init: ['#64748b', 'Đang khởi tạo'], connecting: ['#f59e0b', 'Đang kết nối…'],
+      ok: ['#22c55e', live ? 'Trực tiếp' : 'Đã đồng bộ'], pending: ['#f59e0b', 'Chờ gửi…'],
+      sending: ['#38bdf8', 'Đang gửi…'], offline: ['#ef4444', 'Mất kết nối'],
+      choose: ['#f59e0b', 'Chọn nguồn dữ liệu'], notfound: ['#ef4444', 'Sai mã giải']
+    };
+    const m = map[E.status] || map.init, p = ensurePill();
+    p.innerHTML = '<i style="background:' + m[0] + '"></i>' + m[1];
+    p.title = E.detail || '';
+    if (E.status === 'ok' || E.status === 'notfound') hideLoading();
+  }
+  function showLoading() {
+    if (loadingEl) return;
+    loadingEl = document.createElement('div');
+    loadingEl.style.cssText = 'position:fixed;inset:0;z-index:1500;background:#060b14;color:#a3e635;display:flex;align-items:center;justify-content:center;font:700 14px Inter,system-ui,sans-serif';
+    loadingEl.textContent = 'Đang tải dữ liệu trực tiếp…';
+    document.body.appendChild(loadingEl);
+    setTimeout(hideLoading, 10000);
+  }
+  function hideLoading() { if (loadingEl) { loadingEl.remove(); loadingEl = null; } }
+
+  /* ---- Vẽ lại giao diện sau khi nhận dữ liệu (không làm gián đoạn ô đang gõ) ---- */
+  function refresh() {
+    const render = () => {
+      try {
+        App.updateShellChrome(); App.renderCurrentView();
+        if (window.PZV10) PZV10.render();
+        if (App.tvScoreboardOpen) App.renderTvScoreboard();
+        if (App.tvDrawOpen) App.renderTvDraw();
+      } catch (e) { console.warn('[PZSync] render', e); }
+    };
+    const a = document.activeElement;
+    const editing = a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.closest && a.closest('#main-content');
+    if (editing) {
+      pendingRender = true;
+      a.addEventListener('blur', () => { if (pendingRender) { pendingRender = false; setTimeout(render, 150); } }, { once: true });
+    } else render();
+  }
+
+  /* ---- Hộp thoại chọn nguồn dữ liệu lần đầu ---- */
+  function askSource(info) {
+    return new Promise(resolve => { choice = { info, resolve }; showChoice(); });
+  }
+  function showChoice() {
+    if (!choice) return;
+    const c = choice.info;
+    const line = x => x.events + ' nội dung · ' + x.teams + ' đội · ' + x.matches + ' trận';
+    const btn = 'px-4 py-2 rounded-xl text-xs font-black ';
+    App.openModal({
+      title: 'Đồng bộ lần đầu trên thiết bị này',
+      bodyHtml: '<div class="space-y-3 text-xs text-slate-300"><p>Tài khoản của bạn đã có dữ liệu giải trên cloud. Chọn nguồn dữ liệu sẽ dùng:</p>' +
+        '<div class="p-3 rounded-xl bg-slate-900 border border-slate-700"><b class="text-white">Cloud</b><br>' + line(c.remote) + '</div>' +
+        '<div class="p-3 rounded-xl bg-slate-900 border border-slate-700"><b class="text-white">Máy này</b><br>' + line(c.local) + '</div>' +
+        '<p class="text-amber-300">Nếu chọn Cloud, dữ liệu máy này vẫn được lưu thành điểm sao lưu (Thiết lập → Sao lưu).</p></div>',
+      footerHtml: '<button onclick="PZSync.choose(\'local\')" class="' + btn + 'bg-slate-800 text-white">Dùng dữ liệu máy này (ghi đè cloud)</button>' +
+        '<button onclick="PZSync.choose(\'cloud\')" class="' + btn + 'bg-lime-400 text-slate-950">Lấy dữ liệu từ cloud</button>'
+    });
+  }
+  async function backupLocal() {
+    for (const e of (PZV10.events || [])) {
+      const d = e.data || {};
+      if ((d.teams || []).length || (d.matches || []).length) {
+        await Storage.createSafetyBackup('Trước khi đồng bộ lần đầu – ' + (e.name || 'Nội dung'), d);
+      }
+    }
+  }
+
+  /* ---- Hộp thoại chia sẻ (Chủ sân) ---- */
+  function links() {
+    const code = engine && engine.E.shareCode;
+    if (!code) return null;
+    const base = location.origin + location.pathname;
+    const pub = base + '?mode=public&t=' + code;
+    return { pub, tv: pub + '&tv=1' };
+  }
+  function onPill() {
+    if (!engine) return;
+    if (engine.E.status === 'choose') return showChoice();
+    if (engine.E.mode !== 'owner') return;
+    if (window.PZRoles && !PZRoles.isOwner()) return App.toast('Chỉ Chủ sân xem được liên kết chia sẻ.', 'warning');
+    const L = links(), E = engine.E;
+    App.openModal({
+      title: 'Đồng bộ thời gian thực',
+      bodyHtml: '<div class="space-y-3 text-xs text-slate-300">' +
+        '<div>Trạng thái: <b class="text-white">' + esc(E.status) + '</b>' + (E.detail ? ' · <span class="text-amber-300">' + esc(E.detail) + '</span>' : '') + ' · phiên bản #' + E.rev + '</div>' +
+        (L ? '<div><div class="text-slate-400 mb-1">Link cho khán giả / VĐV (chỉ xem)</div><input readonly value="' + esc(L.pub) + '" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]" onclick="this.select()"></div>' +
+          '<div><div class="text-slate-400 mb-1">Link màn hình TV (tự mở bảng điểm)</div><input readonly value="' + esc(L.tv) + '" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white font-mono text-[11px]" onclick="this.select()"></div>' +
+          '<div class="flex items-center gap-3"><canvas id="pz-sync-qr" class="rounded-lg bg-white p-1"></canvas><span class="text-slate-400">Quét QR để mở link khán giả.</span></div>'
+          : '<div class="text-amber-300">Chưa có mã chia sẻ. Hãy đồng bộ ít nhất một lần.</div>') +
+        '<div class="text-slate-500">Nhiều điện thoại trọng tài cùng đăng nhập tài khoản này đều ghi được; thay đổi được gộp theo từng trận.</div></div>',
+      footerHtml: '<button onclick="App.closeModal()" class="px-4 py-2 rounded-xl bg-slate-800 text-white text-xs">Đóng</button>' +
+        '<button onclick="PZSync.now()" class="px-4 py-2 rounded-xl bg-lime-400 text-slate-950 text-xs font-black">Đồng bộ ngay</button>'
+    });
+    const c = document.getElementById('pz-sync-qr');
+    if (c && L && typeof QR !== 'undefined') QR.renderToCanvas(c, L.pub, 160);
+  }
+
+  window.PZSync = {
+    choose(v) { if (!choice) return; const c = choice; choice = null; App.closeModal(); c.resolve(v); },
+    now() { if (engine) engine.syncNow().then(() => App.toast('Đã đồng bộ.', 'success')); },
+    get engine() { return engine; }
+  };
+
+  /* ---- Khởi động sau khi App.init (và đăng nhập) xong ---- */
+  async function boot() {
+    if (!cfg.supabaseUrl || !cfg.supabaseKey || !window.supabase) {
+      console.info('[PZSync] Thiếu cấu hình Supabase, bỏ qua đồng bộ.'); return;
+    }
+    const sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseKey);
+    const common = {
+      sb, App, PZV10: window.PZV10, ls: LS, device: DEVICE, normalizeState,
+      onStatus: paint, refresh, askSource, backupLocal
+    };
+    if (PUBLIC) {
+      const code = getCode();
+      if (!code) { App.toast('Link thiếu mã giải. Nhờ ban tổ chức gửi lại link.', 'warning'); return; }
+      showLoading();
+      engine = createEngine(Object.assign({ mode: 'public', code }, common));
+    } else {
+      const s = await sb.auth.getSession();
+      const session = s && s.data && s.data.session;
+      if (!session) { console.info('[PZSync] Chưa đăng nhập Supabase, không đồng bộ.'); return; }
+      try { sb.realtime.setAuth(session.access_token); } catch (e) { /* ignore */ }
+      sb.auth.onAuthStateChange((ev, ss) => { if (ss && ss.access_token) { try { sb.realtime.setAuth(ss.access_token); } catch (e) { /* ignore */ } } });
+      engine = createEngine(Object.assign({ mode: 'owner', uid: session.user.id }, common));
+    }
+    ensurePill();
+    await engine.start();
+    window.addEventListener('online', () => { engine.pull(true); if (engine.E.dirty) engine.push(); });
+    if (PUBLIC && q.get('tv') === '1') {
+      App.openTvScoreboardMode();
+      App.toggleTvAutoCycle();
+    }
+  }
+
+  const init0 = App.init.bind(App);
+  App.init = async function () {
+    const r = await init0();
+    try { await boot(); } catch (e) { console.warn('[PZSync]', e); hideLoading(); }
+    return r;
+  };
+})();
