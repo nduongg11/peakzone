@@ -500,7 +500,7 @@
       const inp = 'width:100%;box-sizing:border-box;background:#020617;border:1px solid #334155;border-radius:12px;padding:12px;color:#fff;font:700 15px monospace;text-align:center;margin-bottom:8px';
       const btn = 'width:100%;padding:12px;border-radius:12px;font-weight:900;font-size:14px;cursor:pointer;margin-top:8px;';
       const box = document.createElement('div');
-      box.style.cssText = 'position:fixed;inset:0;z-index:2000;background:#060b14;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto;font-family:Inter,system-ui,sans-serif';
+      box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#060b14;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto;font-family:Inter,system-ui,sans-serif';
       box.innerHTML =
         '<div style="width:100%;max-width:380px;background:#0d1526;border:1px solid #334155;border-radius:20px;padding:24px;color:#e2e8f0">' +
         '<div style="font-weight:900;font-size:22px;color:#a3e635">PeakZone</div>' +
