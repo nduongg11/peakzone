@@ -7233,7 +7233,12 @@
 
       /* ===================== 3. DISPATCH & ETA ===================== */
       renderDispatch() {
-        const matches = (App.state.matches || []).filter(m => m.teamA && m.teamB && m.status !== 'done');
+        const norm = m => Object.assign({}, m, {
+  teamA: m.teamA || m.t1Id, teamB: m.teamB || m.t2Id,
+  scoreA: m.scoreA != null ? m.scoreA : m.s1, scoreB: m.scoreB != null ? m.scoreB : m.s2
+});
+const allMatches = (App.state.matches || []).map(norm).filter(m => m.teamA && m.teamB);
+const matches = allMatches.filter(m => m.status !== 'done' && m.status !== 'finished');
         const avgMin = 18;
         const rows = matches.slice(0, 20).map((m, i) => {
           const eta = new Date(Date.now() + Math.floor(i / 4) * avgMin * 60000);
