@@ -566,7 +566,7 @@
   // Hiện màn hình chào khi: không phải link khán giả, link không có mã, chưa đăng nhập Supabase
   async function gateLanding() {
     try {
-      if (PUBLIC || q.get('t')) return;
+      if (PUBLIC || q.get('t') || q.get('reset') === '1') return;
       if (sessionStorage.getItem('pz_role_chosen') === 'owner') return;
       if (!cfg.supabaseUrl || !cfg.supabaseKey || !window.supabase) return;
       const sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseKey);
@@ -574,6 +574,134 @@
       if (s && s.data && s.data.session) return;
       await landing(sb);
     } catch (e) { /* ignore */ }
+  }
+
+  /* ---- Quay lại / Quên mật khẩu / Đặt lại mật khẩu ---- */
+  const getSb = () => window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseKey);
+  const emsg = e => (e && (e.message || e.error_description)) || String(e);
+  const FIELD = 'width:100%;box-sizing:border-box;background:#020617;border:1px solid #334155;border-radius:12px;padding:12px;color:#fff;font:600 14px Inter,system-ui,sans-serif;margin-bottom:8px';
+  const BTN = 'width:100%;padding:12px;border-radius:12px;font-weight:900;font-size:14px;cursor:pointer;margin-top:6px;border:0;';
+
+  function goHome(asOwner) {
+    try {
+      sessionStorage.removeItem('pz_roles_public');
+      if (asOwner) sessionStorage.setItem('pz_role_chosen', 'owner'); else sessionStorage.removeItem('pz_role_chosen');
+    } catch (e) { /* ignore */ }
+    location.href = location.pathname;
+  }
+
+  function overlay(html) {
+    const box = document.createElement('div');
+    box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(6,11,20,.96);display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto;font-family:Inter,system-ui,sans-serif';
+    ['visibility:visible', 'opacity:1', 'pointer-events:auto', 'display:flex'].forEach(p => {
+      const kv = p.split(':'); box.style.setProperty(kv[0], kv[1], 'important');
+    });
+    box.innerHTML = '<div style="width:100%;max-width:380px;background:#0d1526;border:1px solid #334155;border-radius:20px;padding:24px;color:#e2e8f0">' + html + '</div>';
+    document.body.appendChild(box);
+    return box;
+  }
+
+  function showForgot(prefill) {
+    const box = overlay(
+      '<div style="font-weight:900;font-size:20px;color:#a3e635">Quên mật khẩu</div>' +
+      '<div style="font-size:13px;color:#94a3b8;margin:4px 0 14px">Nhập email đã đăng ký, hệ thống sẽ gửi liên kết đặt lại mật khẩu.</div>' +
+      '<input id="pz-f-mail" type="email" placeholder="Email" autocomplete="email" data-pzx="1" style="' + FIELD + '">' +
+      '<div id="pz-f-msg" style="font-size:12px;min-height:18px;margin-bottom:4px"></div>' +
+      '<button id="pz-f-send" style="' + BTN + 'background:#a3e635;color:#020617">Gửi liên kết</button>' +
+      '<button id="pz-f-close" style="' + BTN + 'background:transparent;border:1px solid #475569;color:#cbd5e1;font-weight:700">Đóng</button>');
+    const mail = box.querySelector('#pz-f-mail'), msg = box.querySelector('#pz-f-msg'), send = box.querySelector('#pz-f-send');
+    mail.value = prefill || '';
+    box.querySelector('#pz-f-close').onclick = () => box.remove();
+    const submit = async () => {
+      const email = mail.value.trim();
+      if (!/^\S+@\S+\.\S+$/.test(email)) { msg.style.color = '#f87171'; msg.textContent = 'Email không hợp lệ.'; return; }
+      send.disabled = true; send.textContent = 'Đang gửi…'; msg.textContent = '';
+      try {
+        const r = await getSb().auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname + '?reset=1' });
+        if (r.error) throw r.error;
+        msg.style.color = '#4ade80';
+        msg.textContent = 'Nếu email đã đăng ký, bạn sẽ nhận được thư trong vài phút. Kiểm tra cả mục Spam.';
+        send.textContent = 'Gửi lại';
+      } catch (e) {
+        msg.style.color = '#f87171'; msg.textContent = emsg(e); send.textContent = 'Gửi liên kết';
+      }
+      send.disabled = false;
+    };
+    send.onclick = submit;
+    mail.onkeydown = e => { if (e.key === 'Enter') submit(); };
+    setTimeout(() => mail.focus(), 50);
+  }
+
+  // Người dùng bấm liên kết trong email (?reset=1) → đặt mật khẩu mới
+  async function showReset() {
+    const box = overlay(
+      '<div style="font-weight:900;font-size:20px;color:#a3e635">Đặt mật khẩu mới</div>' +
+      '<div id="pz-r-msg" style="font-size:13px;color:#94a3b8;margin:6px 0 12px">Đang xác thực liên kết…</div>' +
+      '<input id="pz-r-p1" type="password" placeholder="Mật khẩu mới (tối thiểu 6 ký tự)" autocomplete="new-password" data-pzx="1" style="' + FIELD + '" disabled>' +
+      '<input id="pz-r-p2" type="password" placeholder="Nhập lại mật khẩu mới" autocomplete="new-password" data-pzx="1" style="' + FIELD + '" disabled>' +
+      '<button id="pz-r-go" style="' + BTN + 'background:#a3e635;color:#020617" disabled>Lưu mật khẩu</button>' +
+      '<button id="pz-r-back" style="' + BTN + 'background:transparent;border:1px solid #475569;color:#cbd5e1;font-weight:700">Về trang đăng nhập</button>');
+    const msg = box.querySelector('#pz-r-msg'), p1 = box.querySelector('#pz-r-p1'), p2 = box.querySelector('#pz-r-p2'), go = box.querySelector('#pz-r-go');
+    box.querySelector('#pz-r-back').onclick = () => goHome(true);
+    let sb = null, session = null;
+    try {
+      sb = getSb();
+      for (let i = 0; i < 8 && !session; i++) {
+        const s = await sb.auth.getSession();
+        session = s && s.data && s.data.session;
+        if (!session) await new Promise(r => setTimeout(r, 500));
+      }
+    } catch (e) { /* ignore */ }
+    if (!session) {
+      msg.style.color = '#f87171';
+      msg.textContent = 'Liên kết đã hết hạn hoặc không hợp lệ. Hãy yêu cầu gửi lại từ màn hình đăng nhập.';
+      return;
+    }
+    msg.textContent = 'Nhập mật khẩu mới cho tài khoản của bạn.';
+    p1.disabled = p2.disabled = go.disabled = false;
+    const submit = async () => {
+      if (p1.value.length < 6) { msg.style.color = '#f87171'; msg.textContent = 'Mật khẩu tối thiểu 6 ký tự.'; return; }
+      if (p1.value !== p2.value) { msg.style.color = '#f87171'; msg.textContent = 'Hai mật khẩu không khớp.'; return; }
+      go.disabled = true; go.textContent = 'Đang lưu…';
+      try {
+        const r = await sb.auth.updateUser({ password: p1.value });
+        if (r.error) throw r.error;
+        msg.style.color = '#4ade80'; msg.textContent = 'Đã đổi mật khẩu. Đang chuyển về trang đăng nhập…';
+        try { await sb.auth.signOut(); } catch (e) { /* ignore */ }
+        setTimeout(() => goHome(true), 1500);
+      } catch (e) {
+        msg.style.color = '#f87171'; msg.textContent = emsg(e); go.disabled = false; go.textContent = 'Lưu mật khẩu';
+      }
+    };
+    go.onclick = submit;
+    p2.onkeydown = e => { if (e.key === 'Enter') submit(); };
+    setTimeout(() => p1.focus(), 50);
+  }
+
+  // Tự chèn 2 nút dưới ô mật khẩu của form đăng nhập hiện có
+  function enhanceLogin() {
+    const pw = Array.from(document.querySelectorAll('input[type="password"]')).find(x => !x.dataset.pzx);
+    if (!pw) return;
+    pw.dataset.pzx = '1';
+    const host = pw.closest('form') || (pw.parentElement && pw.parentElement.parentElement) || pw.parentElement;
+    if (!host || host.querySelector('.pz-login-extra')) return;
+    const row = document.createElement('div');
+    row.className = 'pz-login-extra';
+    row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px';
+    row.innerHTML =
+      '<button type="button" data-a="back" style="background:transparent;border:1px solid #475569;color:#cbd5e1;border-radius:10px;padding:7px 12px;font:700 12px Inter,system-ui,sans-serif;cursor:pointer">← Quay lại</button>' +
+      '<button type="button" data-a="forgot" style="background:transparent;border:0;color:#a3e635;padding:7px 4px;font:700 12px Inter,system-ui,sans-serif;cursor:pointer;text-decoration:underline">Quên mật khẩu?</button>';
+    row.querySelector('[data-a="back"]').onclick = () => goHome(false);
+    row.querySelector('[data-a="forgot"]').onclick = () => {
+      const m = document.querySelector('input[type="email"]');
+      showForgot(m ? m.value : '');
+    };
+    host.appendChild(row);
+  }
+  function watchLogin() {
+    if (PUBLIC || q.get('reset') === '1') return;
+    try { new MutationObserver(enhanceLogin).observe(document.body, { childList: true, subtree: true }); } catch (e) { /* ignore */ }
+    enhanceLogin();
   }
 
   /* ---- Khởi động sau khi App.init (và đăng nhập) xong ---- */
@@ -626,6 +754,8 @@
   const init0 = App.init.bind(App);
   App.init = async function () {
     await gateLanding();
+    if (q.get('reset') === '1') { showReset(); }
+    else watchLogin();
     const r = await init0();
     try { await boot(); } catch (e) { console.warn('[PZSync]', e); hideLoading(); }
     return r;
