@@ -515,6 +515,9 @@
         '<button id="pz-l-go" style="' + btn + 'border:0;background:#38bdf8;color:#020617;margin-top:0">Vào giải</button>' +
         '</div>';
       document.body.appendChild(box);
+      ['visibility:visible', 'opacity:1', 'pointer-events:auto', 'display:flex'].forEach(p => {
+        const kv = p.split(':'); box.style.setProperty(kv[0], kv[1], 'important');
+      });
       const $ = id => box.querySelector(id);
       let role = 'ath';
       const setRole = r => {
