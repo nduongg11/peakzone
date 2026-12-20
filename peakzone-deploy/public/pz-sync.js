@@ -522,8 +522,7 @@
       box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#060b14;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto;font-family:Inter,system-ui,sans-serif';
       box.innerHTML =
         '<div style="width:100%;max-width:380px;background:#0d1526;border:1px solid #334155;border-radius:20px;padding:24px;color:#e2e8f0">' +
-        '<img src="/og-image.png" alt="PeakZone by Thùy Dương" style="width:48px;height:48px;border-radius:12px;object-fit:cover;margin-bottom:10px;display:block">' +
-'<img src="/icons/icon-192.svg" alt="PeakZone by Thùy Dương" style="width:48px;height:48px;border-radius:12px;object-fit:cover;margin-bottom:10px;display:block">' +
+       '<div style="width:48px;height:48px;border-radius:12px;background:#a3e635;color:#060b14;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:20px;margin-bottom:10px">PZ</div>' +
         '<h1 style="margin:0;font-weight:900;font-size:24px;line-height:1.15;color:#a3e635">PeakZone</h1>' +
         '<div style="font-size:12px;font-weight:700;color:#38bdf8;margin-top:4px">Nền tảng Quản lý Giải đấu &amp; Sân Pickleball</div>' +
         '<div style="font-size:13px;color:#94a3b8;margin:4px 0 16px">Chọn cách truy cập</div>' +
